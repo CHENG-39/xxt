@@ -389,7 +389,6 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
     """
     soup = BeautifulSoup(html_content, "lxml")
     form_data = _extract_form_data(soup)
-    answer_inputs = _extract_answer_inputs(soup)
     
     # 检查是否存在字体加密
     has_font_encryption = bool(soup.find("style", id="cxSecretStyle"))
@@ -403,7 +402,7 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
     # 处理所有问题
     questions = []
     for div_tag in soup.find("form").find_all("div", class_="singleQuesId"):
-        question = _process_question(div_tag, font_decoder, answer_inputs)
+        question = _process_question(div_tag, font_decoder, soup)
         if question:
             questions.append(question)
     
@@ -431,36 +430,46 @@ def _extract_form_data(soup: BeautifulSoup) -> Dict[str, Any]:
     return form_data
 
 
-def _extract_answer_inputs(soup: BeautifulSoup) -> Dict[str, list]:
-    """收集每道题页面上真实存在的答案输入框 name。
+def _collect_answer_fields(div_tag, soup, question_id: str) -> Dict[str, str]:
+    """收集某道题在页面上真实存在的答案字段名。
 
-    超星填空题的每个空位是一个独立输入框，name 形如 ``answer{题目ID}_1``、
-    ``answer{题目ID}_2``……而单选/多选/判断/简答通常使用 ``answer{题目ID}``。
-    这里按题目ID归类，供提交时按真实字段名填写（否则填空题会因字段名不符而空白）。
+    超星不同题型/页面版本的字段名并不统一，例如：
+      - 单选/多选/判断: ``<input type="hidden" name="answer{id}">``
+      - 填空题(旧版):   ``<input name="answer{id}_1">`` / ``answer{id}_2`` ...
+      - 填空题(UEditor):``<textarea name="answerEditor{id}1">`` / ``answerEditor{id}2`` ...
+    按题目ID前缀收集，避免依赖具体 DOM 层级；若字段不在题目容器内，再回退到全表单匹配。
     """
-    result: Dict[str, list] = {}
-    form_tag = soup.find("form")
-    if not form_tag:
-        return result
+    fields: Dict[str, str] = {}
 
-    for tag in form_tag.find_all(["input", "textarea"]):
+    def _name_of(tag) -> str:
         name_attr = tag.attrs.get("name")
         if isinstance(name_attr, list):
             name_attr = name_attr[0] if name_attr else ""
-        name = str(name_attr or "")
-        if not name:
-            continue
-        matched = re.match(r"^answer(\d+)(_\d+)?$", name)
-        if not matched:
-            continue
-        names = result.setdefault(matched.group(1), [])
-        if name not in names:
-            names.append(name)
+        return str(name_attr or "")
 
-    return result
+    # 优先：题目自身容器内的答案字段
+    for tag in div_tag.find_all(["input", "textarea"]):
+        name = _name_of(tag)
+        if name and not name.startswith("answertype") and name.startswith("answer"):
+            fields[name] = ""
+
+    # 兜底：答案字段不在题目容器内时，按题目ID在全表单精确/前缀匹配
+    if not fields and soup is not None:
+        plain = f"answer{question_id}"
+        editor = f"answerEditor{question_id}"
+        for tag in soup.find_all(["input", "textarea"]):
+            name = _name_of(tag)
+            if not name:
+                continue
+            if (name == plain
+                    or name.startswith(plain + "_")
+                    or (name.startswith(editor) and name[len(editor):].isdigit())):
+                fields[name] = ""
+
+    return fields
 
 
-def _process_question(div_tag, font_decoder=None, answer_inputs=None) -> Dict[str, Any]:
+def _process_question(div_tag, font_decoder=None, soup=None) -> Dict[str, Any]:
     """处理单个问题"""
     # 提取问题ID和题目类型
     question_id = div_tag.attrs.get("data", "")
@@ -480,14 +489,8 @@ def _process_question(div_tag, font_decoder=None, answer_inputs=None) -> Dict[st
     q_options.sort()
     q_options = '\n'.join(q_options)
     
-    # 组织答案字段：填空题优先使用页面上真实的空位输入框名(answer{id}_1、answer{id}_2 ...)，
-    # 其余题型仍使用 answer{id}
-    answer_field: Dict[str, str] = {}
-    if q_type == "completion" and answer_inputs:
-        names = answer_inputs.get(question_id, [])
-        blank_names = [n for n in names if re.fullmatch(rf"answer{re.escape(question_id)}_\d+", n)]
-        for name in (blank_names or names):
-            answer_field[name] = ""
+    # 组织答案字段：使用页面上真实存在的字段名（填空题可能是 answerEditor{id}1/2... 或 answer{id}_1...）
+    answer_field = _collect_answer_fields(div_tag, soup, question_id)
     if not answer_field:
         answer_field[f"answer{question_id}"] = ""
     answer_field[f"answertype{question_id}"] = q_type_code
