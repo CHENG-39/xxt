@@ -39,7 +39,7 @@ jobs:
         run: |
           cat > config.ini << 'EOF'
           [tiku]
-          enabled=false
+          enabled=true
           provider=TikuYanxi
           tokens=${{ secrets.TIKU_TOKENS }}
           submit=false
