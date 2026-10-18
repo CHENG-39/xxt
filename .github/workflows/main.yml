@@ -49,4 +49,4 @@ jobs:
           EOF
 
       - name: Run main.py
-        run: python main.py -u 13871837358 -p pan123456. -l 264763041
+        run: python main.py -u 13979013277 -p SHAOjianyu3277 -l 265779452
