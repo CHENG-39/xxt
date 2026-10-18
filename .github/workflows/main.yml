@@ -22,11 +22,31 @@ jobs:
       - name: 安装依赖包
         run: | # 安装依赖包
           pip install -r ./requirements.txt 
-          
-      
+
+      # C：持久化搜题缓存，跨运行去重，减少重复扣费
+      - name: 恢复搜题缓存
+        uses: actions/cache@v4
+        with:
+          path: cache.json
+          key: tiku-cache-${{ github.ref }}-${{ github.run_id }}
+          restore-keys: |
+            tiku-cache-${{ github.ref }}-
+
+      # 只生成 [tiku] 节；账号/密码/课程 ID 仍走 -u/-p/-l
+      # enabled=false 可整体关闭题库（只刷视频/文档）
+      # submit=false 只保存不提交；改成 true 则覆盖率达到 cover_rate 时自动提交（必须全小写）
+      - name: 生成题库配置
+        run: |
+          cat > config.ini << 'EOF'
+          [tiku]
+          enabled=true
+          provider=TikuYanxi
+          tokens=${{ secrets.TIKU_TOKENS }}
+          submit=false
+          cover_rate=0.9
+          true_list=正确,对,√,是
+          false_list=错误,错,×,否,不对,不正确
+          EOF
+
       - name: Run main.py
-        env:
-          CHAOXING_USERNAME: ${{ secrets.CHAOXING_USERNAME }}
-          CHAOXING_PASSWORD: ${{ secrets.CHAOXING_PASSWORD }}
-          CHAOXING_COURSE_LIST: ${{ secrets.CHAOXING_COURSE_LIST }}
         run: python main.py -u 13871837358 -p pan123456. -l 264763041

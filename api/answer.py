@@ -24,6 +24,20 @@ disable_warnings(exceptions.InsecureRequestWarning)
 
 __all__ = ["CacheDAO", "Tiku", "TikuFallback", "TikuYanxi", "TikuGo", "TikuLike", "TikuAdapter", "AI", "SiliconFlow"]
 
+# 题库查询去重锁：保证同一道题在任何时刻只会真正请求题库一次（言溪按次扣费）
+_query_locks: dict[str, threading.Lock] = {}
+_query_locks_guard = threading.Lock()
+
+
+def _get_query_lock(title: str) -> threading.Lock:
+    with _query_locks_guard:
+        lock = _query_locks.get(title)
+        if lock is None:
+            lock = threading.Lock()
+            _query_locks[title] = lock
+        return lock
+
+
 class CacheDAO:
     """
     @Author: SocialSisterYi
@@ -215,13 +229,15 @@ class Tiku:
         q_info['title'] = sub(r'（\d+\.\d+分）$', '', q_info['title'])
         logger.debug(f"处理后标题：{q_info['title']}")
 
-        # 先过缓存
         cache_dao = CacheDAO()
-        answer = cache_dao.get_cache(q_info['title'])
-        if answer:
-            logger.info(f"从缓存中获取答案：{q_info['title']} -> {answer}")
-            return answer.strip()
-        else:
+        # 以题干为粒度加锁，避免并发章节对同一道题重复搜题
+        lock = _get_query_lock(q_info['title'])
+        with lock:
+            answer = cache_dao.get_cache(q_info['title'])
+            if answer:
+                logger.info(f"从缓存中获取答案：{q_info['title']} -> {answer}")
+                return answer.strip()
+
             answer = self._query(q_info)
             if answer:
                 answer = answer.strip()
@@ -254,6 +270,14 @@ class Tiku:
             self.config_set(self._get_conf())
         if self.DISABLE:
             return self
+
+        # 题库总开关：enabled=false 时整个题库功能关闭（只刷视频/文档, 跳过测验）
+        enabled = str(self._conf.get('enabled', 'true')).strip().lower()
+        if enabled in ('false', '0', 'no', 'off', 'n'):
+            self.DISABLE = True
+            logger.info("题库功能已在配置中关闭 (enabled=false), 本次仅刷视频/文档")
+            return self
+
         try:
             cls_name = self._conf['provider']
             if not cls_name:
