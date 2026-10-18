@@ -34,6 +34,52 @@ def get_timestamp():
     return str(int(time.time() * 1000))
 
 
+# 去掉题库答案里“第1空:”“（1）”“1、”这类空位编号前缀（保守：不处理“.”“:”以免误删小数/比值）
+_BLANK_INDEX_PREFIX = re.compile(
+    r"^(?:第\s*[0-9一二三四五六七八九十]+\s*空\s*[:：]?\s*"
+    r"|[（(]\s*\d+\s*[)）]\s*"
+    r"|\d+\s*[、)）]\s*)"
+)
+
+
+def _clean_blank(text: str) -> str:
+    """清理填空题单个空位的答案（去掉题库可能携带的空位编号前缀/后缀）"""
+    text = str(text).strip()
+    text = _BLANK_INDEX_PREFIX.sub("", text)
+    text = re.sub(r"\s*#\s*$", "", text)
+    return text.strip()
+
+
+def split_blank_answer(res: str, count: int):
+    """把题库返回的答案拆成 count 个空位（兼容 “第N空:”“#”“|”“换行” 等格式）"""
+    if count <= 1:
+        return [_clean_blank(res)]
+    parts = re.split(r"第\s*[0-9一二三四五六七八九十]+\s*空\s*[:：]?", str(res))
+    parts = [p.strip() for p in parts if p and p.strip()]
+    if len(parts) == count:
+        return [_clean_blank(p) for p in parts]
+    for sep in ("#", "|", "\n", "\r"):
+        parts = [p.strip() for p in str(res).split(sep) if p.strip()]
+        if len(parts) == count:
+            return [_clean_blank(p) for p in parts]
+    # 无法确定拆分时，整段放入第一个空位，其余留空
+    return [str(res).strip()] + [""] * (count - 1)
+
+
+def fill_answer_fields(q: dict, answer: str):
+    """按页面上真实存在的答案字段逐一填写（兼容填空题多空 answer{id}_1、answer{id}_2 ...）"""
+    fields = [k for k in q["answerField"] if k.startswith("answer") and not k.startswith("answertype")]
+    if len(fields) <= 1:
+        value = _clean_blank(answer) if q.get("type") == "completion" and answer else answer
+        for field in fields:
+            q["answerField"][field] = value
+        return
+    values = split_blank_answer(answer, len(fields))
+    for field, value in zip(fields, values):
+        q["answerField"][field] = value
+    logger.info(f"填空题多空拆分 -> {dict(zip(fields, values))}   (原始: {answer})")
+
+
 class SessionManager:
     _instance = None
     _init_lock = threading.Lock()
@@ -917,67 +963,80 @@ class Chaoxing:
             # 添加搜题延迟 #428 - 默认0s延迟
             query_delay = self.kwargs.get("query_delay", 0)
             time.sleep(query_delay)
-            res = self.tiku.query(q)
             answer = ""
-            if not res:
-                # 随机答题
-                answer = random_answer(q["options"])
-                q[f'answerSource{q["id"]}'] = "random"
-            else:
-                # 根据响应结果选择答案
-                if q["type"] == "multiple":
-                    # 多选处理
-                    options_list = multi_cut(q["options"])
-                    res_list = multi_cut(res)
-                    if res_list is not None and options_list is not None:
-                        for _a in clean_res(res_list):
-                            matched = False
-                            for o in options_list:
-                                if (
-                                        is_subsequence(_a, o)  # 去掉各种符号和前面ABCD的答案应当是选项的子序列
-                                ):
-                                    answer += o[:1]
-                                    matched = True
-                                    break # 找到匹配项后立即停止，防止重复添加
-                            if not matched:
-                                best_letter = best_option_by_similarity(_a, options_list, threshold=0.8)
-                                if best_letter:
-                                    answer += best_letter
-                        # 对答案进行排序, 否则会提交失败
-                        answer = "".join(sorted(set(answer)))
-                    # else 如果分割失败那么就直接到下面去随机选
-                elif q["type"] == "single":
-                    # 单选也进行切割，主要是防止返回的答案有异常字符
-                    options_list = multi_cut(q["options"])
-                    if options_list is not None:
-                        t_res = clean_res(res)
-                        for o in options_list:
-                            if is_subsequence(t_res[0], o):
-                                answer = o[:1]
-                                break
-                        if not answer and t_res:
-                            answer = best_option_by_similarity(t_res[0], options_list, threshold=0.8)
-                elif q["type"] == "judgement":
-                    answer = "true" if self.tiku.judgement_select(res) else "false"
-                elif q["type"] == "completion":
-                    if isinstance(res, list):
-                        answer = "".join(res)
-                    elif isinstance(res, str):
-                        answer = res
-                else:
-                    # 其他类型直接使用答案 （目前仅知有简答题，待补充处理）
-                    answer = res
-
-                if not answer:  # 检查 answer 是否为空
-                    logger.warning(f"找到答案但答案未能匹配 -> {res}\t随机选择答案")
-                    answer = random_answer(q["options"])  # 如果为空，则随机选择答案
+            try:
+                res = self.tiku.query(q)
+                if not res:
+                    # 随机答题
+                    answer = random_answer(q["options"])
                     q[f'answerSource{q["id"]}'] = "random"
                 else:
-                    logger.info(f"成功获取到答案：{answer}")
-                    q[f'answerSource{q["id"]}'] = "cover"
-                    found_answers += 1
+                    # 根据响应结果选择答案
+                    if q["type"] == "multiple":
+                        # 多选处理
+                        options_list = multi_cut(q["options"])
+                        res_list = multi_cut(res)
+                        if res_list is not None and options_list is not None:
+                            for _a in clean_res(res_list):
+                                matched = False
+                                for o in options_list:
+                                    if (
+                                            is_subsequence(_a, o)  # 去掉各种符号和前面ABCD的答案应当是选项的子序列
+                                    ):
+                                        answer += o[:1]
+                                        matched = True
+                                        break # 找到匹配项后立即停止，防止重复添加
+                                if not matched:
+                                    best_letter = best_option_by_similarity(_a, options_list, threshold=0.8)
+                                    if best_letter:
+                                        answer += best_letter
+                            # 对答案进行排序, 否则会提交失败
+                            answer = "".join(sorted(set(answer)))
+                        # else 如果分割失败那么就直接到下面去随机选
+                    elif q["type"] == "single":
+                        # 单选也进行切割，主要是防止返回的答案有异常字符
+                        options_list = multi_cut(q["options"])
+                        if options_list is not None:
+                            t_res = clean_res(res)
+                            for o in options_list:
+                                if t_res and is_subsequence(t_res[0], o):
+                                    answer = o[:1]
+                                    break
+                            if not answer and t_res:
+                                answer = best_option_by_similarity(t_res[0], options_list, threshold=0.8)
+                    elif q["type"] == "judgement":
+                        answer = "true" if self.tiku.judgement_select(res) else "false"
+                    elif q["type"] == "completion":
+                        if isinstance(res, list):
+                            answer = "".join(res)
+                        elif isinstance(res, str):
+                            answer = res
+                    else:
+                        # 其他类型直接使用答案 （目前仅知有简答题，待补充处理）
+                        answer = res
+
+                    if not answer:  # 检查 answer 是否为空
+                        logger.warning(f"找到答案但答案未能匹配 -> {res}\t随机选择答案")
+                        answer = random_answer(q["options"])  # 如果为空，则随机选择答案
+                        q[f'answerSource{q["id"]}'] = "random"
+                    else:
+                        logger.info(f"成功获取到答案：{answer}")
+                        q[f'answerSource{q["id"]}'] = "cover"
+                        found_answers += 1
+            except PermissionError:
+                # 题库 TOKEN 用完，向上抛出以停止后续搜题
+                raise
+            except Exception as e:
+                # 单题异常不应导致整个章节失败，退化为随机(填空题则为空)
+                logger.warning(f"题目处理异常, 已跳过该题答案匹配: {str(e)[:80]}")
+                q[f'answerSource{q["id"]}'] = "random"
+                if not answer:
+                    try:
+                        answer = random_answer(q["options"])
+                    except Exception:
+                        answer = ""
             # 填充答案
-            q["answerField"][f'answer{q["id"]}'] = answer
+            fill_answer_fields(q, answer)
             logger.info(f'{q["title"]} 填写答案为 {answer}')
         cover_rate = (found_answers / total_questions) * 100
         logger.info(f"章节检测题库覆盖率： {cover_rate:.0f}%")
@@ -989,24 +1048,18 @@ class Chaoxing:
         else:
             questions["pyFlag"] = "1"
             logger.info(f"章节检测题库覆盖率低于{self.tiku.COVER_RATE * 100:.0f}%，不予提交")
-        # 组建提交表单
-        if questions["pyFlag"] == "1":
-            for q in questions["questions"]:
-                questions.update(
-                    {
-                        f'answer{q["id"]}':
-                            q["answerField"][f'answer{q["id"]}'] if q[f'answerSource{q["id"]}'] == "cover" else '',
-                        f'answertype{q["id"]}': q["answerField"][f'answertype{q["id"]}'],
-                    }
-                )
-        else:
-            for q in questions["questions"]:
-                questions.update(
-                    {
-                        f'answer{q["id"]}': q["answerField"][f'answer{q["id"]}'],
-                        f'answertype{q["id"]}': q["answerField"][f'answertype{q["id"]}'],
-                    }
-                )
+        # 组建提交表单（逐一写入页面上真实存在的答案字段，兼容填空题多空 answer{id}_1、_2 ...）
+        save_only = questions["pyFlag"] == "1"
+        for q in questions["questions"]:
+            is_cover = q.get(f'answerSource{q["id"]}') == "cover"
+            for field_name, field_value in q["answerField"].items():
+                if field_name.startswith("answertype"):
+                    questions[field_name] = field_value
+                elif save_only:
+                    # 仅保存模式：题库命中(cover)才写入答案，随机/空答保持为空
+                    questions[field_name] = field_value if is_cover else ''
+                else:
+                    questions[field_name] = field_value
 
         del questions["questions"]
 

@@ -389,6 +389,7 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
     """
     soup = BeautifulSoup(html_content, "lxml")
     form_data = _extract_form_data(soup)
+    answer_inputs = _extract_answer_inputs(soup)
     
     # 检查是否存在字体加密
     has_font_encryption = bool(soup.find("style", id="cxSecretStyle"))
@@ -402,7 +403,7 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
     # 处理所有问题
     questions = []
     for div_tag in soup.find("form").find_all("div", class_="singleQuesId"):
-        question = _process_question(div_tag, font_decoder)
+        question = _process_question(div_tag, font_decoder, answer_inputs)
         if question:
             questions.append(question)
     
@@ -426,11 +427,40 @@ def _extract_form_data(soup: BeautifulSoup) -> Dict[str, Any]:
         if "name" not in input_tag.attrs or "answer" in input_tag.attrs["name"]:
             continue
         form_data[input_tag.attrs["name"]] = input_tag.attrs.get("value", "")
-    
+
     return form_data
 
 
-def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
+def _extract_answer_inputs(soup: BeautifulSoup) -> Dict[str, list]:
+    """收集每道题页面上真实存在的答案输入框 name。
+
+    超星填空题的每个空位是一个独立输入框，name 形如 ``answer{题目ID}_1``、
+    ``answer{题目ID}_2``……而单选/多选/判断/简答通常使用 ``answer{题目ID}``。
+    这里按题目ID归类，供提交时按真实字段名填写（否则填空题会因字段名不符而空白）。
+    """
+    result: Dict[str, list] = {}
+    form_tag = soup.find("form")
+    if not form_tag:
+        return result
+
+    for tag in form_tag.find_all(["input", "textarea"]):
+        name_attr = tag.attrs.get("name")
+        if isinstance(name_attr, list):
+            name_attr = name_attr[0] if name_attr else ""
+        name = str(name_attr or "")
+        if not name:
+            continue
+        matched = re.match(r"^answer(\d+)(_\d+)?$", name)
+        if not matched:
+            continue
+        names = result.setdefault(matched.group(1), [])
+        if name not in names:
+            names.append(name)
+
+    return result
+
+
+def _process_question(div_tag, font_decoder=None, answer_inputs=None) -> Dict[str, Any]:
     """处理单个问题"""
     # 提取问题ID和题目类型
     question_id = div_tag.attrs.get("data", "")
@@ -450,15 +480,24 @@ def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
     q_options.sort()
     q_options = '\n'.join(q_options)
     
+    # 组织答案字段：填空题优先使用页面上真实的空位输入框名(answer{id}_1、answer{id}_2 ...)，
+    # 其余题型仍使用 answer{id}
+    answer_field: Dict[str, str] = {}
+    if q_type == "completion" and answer_inputs:
+        names = answer_inputs.get(question_id, [])
+        blank_names = [n for n in names if re.fullmatch(rf"answer{re.escape(question_id)}_\d+", n)]
+        for name in (blank_names or names):
+            answer_field[name] = ""
+    if not answer_field:
+        answer_field[f"answer{question_id}"] = ""
+    answer_field[f"answertype{question_id}"] = q_type_code
+
     return {
         "id": question_id,
         "title": q_title,
         "options": q_options,
         "type": q_type,
-        "answerField": {
-            f"answer{question_id}": "",
-            f"answertype{question_id}": q_type_code,
-        },
+        "answerField": answer_field,
     }
 
 
