@@ -2,7 +2,7 @@ name: 刷课
  
 on: 
   push:
-    branches: [ main ]
+    branches: [ main, feat/ai-answer ]
   #是否开始每天8点定时刷课，若要开启请把下面两行注释去掉
   #schedule:
   #  - cron: "0 8 * * *" 
@@ -35,13 +35,24 @@ jobs:
       # 只生成 [tiku] 节；账号/密码/课程 ID 仍走 -u/-p/-l
       # enabled=false 可整体关闭题库（只刷视频/文档）
       # submit=false 只保存不提交；改成 true 则覆盖率达到 cover_rate 时自动提交（必须全小写）
+      # 题库改为 AI 大模型：复用同一份 cache.json 缓存机制（旧题库答案继续命中，只对缓存缺失的题调用模型）
+      # 需要在仓库 Secrets 配置：AI_ENDPOINT / AI_KEY / AI_MODEL
+      # check_llm_connection=false：CI 无 TTY，连接检查失败会卡在 input() 上直接崩
       - name: 生成题库配置
         run: |
           cat > config.ini << 'EOF'
           [tiku]
           enabled=true
-          provider=TikuYanxi
-          tokens=${{ secrets.TIKU_TOKENS }}
+          provider=AI
+          endpoint=${{ secrets.AI_ENDPOINT }}
+          key=${{ secrets.AI_KEY }}
+          model=${{ secrets.AI_MODEL }}
+          http_proxy=
+          min_interval_seconds=3
+          ai_retry_times=3
+          ai_retry_backoff=2.0
+          ai_timeout=120
+          check_llm_connection=false
           submit=false
           cover_rate=0.9
           true_list=正确,对,√,是

@@ -960,6 +960,13 @@ class Chaoxing:
         found_answers = 0
         for q in questions["questions"]:
             logger.debug(f"当前题目信息 -> {q}")
+            # 页面上已有答案的题：不再搜题、不再覆盖，直接保留原答案
+            # （例如上一轮只保存未提交、或人工在网页上填过答案）
+            if q.get("answered"):
+                logger.info(f'题目已有答案, 跳过作答: {q["title"]}')
+                q[f'answerSource{q["id"]}'] = "existing"
+                found_answers += 1
+                continue
             # 添加搜题延迟 #428 - 默认0s延迟
             query_delay = self.kwargs.get("query_delay", 0)
             time.sleep(query_delay)
@@ -1051,12 +1058,14 @@ class Chaoxing:
         # 组建提交表单（逐一写入页面上真实存在的答案字段，兼容填空题多空 answer{id}_1、_2 ...）
         save_only = questions["pyFlag"] == "1"
         for q in questions["questions"]:
-            is_cover = q.get(f'answerSource{q["id"]}') == "cover"
+            answer_source = q.get(f'answerSource{q["id"]}')
+            # existing 表示该题页面已有答案，需要原样回填，不能被空值擦掉
+            is_cover = answer_source in ("cover", "existing")
             for field_name, field_value in q["answerField"].items():
                 if field_name.startswith("answertype"):
                     questions[field_name] = field_value
                 elif save_only:
-                    # 仅保存模式：题库命中(cover)才写入答案，随机/空答保持为空
+                    # 仅保存模式：题库命中(cover)或已有答案(existing)才写入，随机/空答保持为空
                     questions[field_name] = field_value if is_cover else ''
                 else:
                     questions[field_name] = field_value

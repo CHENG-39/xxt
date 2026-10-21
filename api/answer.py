@@ -13,7 +13,13 @@ from typing import Optional
 
 import httpx
 import requests
-from openai import OpenAI
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    OpenAI,
+    RateLimitError,
+)
 from urllib3 import disable_warnings, exceptions
 
 from api.answer_check import check_answer
@@ -1006,10 +1012,27 @@ class TikuAdapter(Tiku):
 
 class AI(Tiku):
     # AI大模型答题实现
+    DEFAULT_RETRY_TIMES = 3          # 限流/网络异常时的最大尝试次数
+    DEFAULT_RETRY_BACKOFF = 2.0      # 指数退避基数(秒)
+    MAX_RETRY_WAIT = 60.0            # 单次退避上限(秒)
+    DEFAULT_TIMEOUT = 120.0          # 单次请求超时(秒)
+    DEFAULT_MIN_INTERVAL = 3.0       # 全局请求间隔(秒)
+
     def __init__(self) -> None:
         super().__init__()
         self.name = 'AI大模型答题'
         self.last_request_time = None
+        self.endpoint = ''
+        self.key = ''
+        self.model = ''
+        self.http_proxy = ''
+        self.min_interval_seconds = self.DEFAULT_MIN_INTERVAL
+        self.retry_times = self.DEFAULT_RETRY_TIMES
+        self.retry_backoff = self.DEFAULT_RETRY_BACKOFF
+        self.timeout = self.DEFAULT_TIMEOUT
+        # 全局限流：同一进程内多个章节线程共享请求间隔，避免并发触发 429
+        self._slot_lock = threading.Lock()
+        self._next_slot = 0.0
 
     def _is_deepseek_v4(self) -> bool:
         return (
@@ -1024,12 +1047,113 @@ class AI(Tiku):
         return kwargs
 
     def _wait_for_interval(self):
-        if self.last_request_time:
-            interval_time = time.time() - self.last_request_time
-            if interval_time < self.min_interval_seconds:
-                sleep_time = self.min_interval_seconds - interval_time
-                logger.debug(f"API请求间隔过短, 等待 {sleep_time} 秒")
-                time.sleep(sleep_time)
+        """全局限流：多个章节线程共享同一个请求间隔（预占时间槽，避免并发突发）。
+
+        旧实现只用实例属性记录上一次请求时间且没有加锁，jobs>1 时实际 QPS 会翻倍，
+        容易在低配额账号上连续触发 429。这里改为加锁预占时间槽。
+        """
+        interval = max(0.0, float(self.min_interval_seconds or 0))
+        with self._slot_lock:
+            now = time.time()
+            earliest = max(now, self._next_slot)
+            self._next_slot = earliest + interval
+            self.last_request_time = earliest
+        wait = earliest - now
+        if wait > 0:
+            logger.debug(f"API请求间隔控制, 等待 {wait:.2f} 秒")
+            time.sleep(wait)
+
+    def _build_client(self) -> OpenAI:
+        # 关闭 SDK 自带重试，重试策略统一由 _chat 控制（便于日志与退避观察）
+        kwargs = {
+            'base_url': self.endpoint,
+            'api_key': self.key,
+            'max_retries': 0,
+            'timeout': self.timeout,
+        }
+        if self.http_proxy:
+            return OpenAI(http_client=httpx.Client(proxy=self.http_proxy), **kwargs)
+        return OpenAI(**kwargs)
+
+    @staticmethod
+    def _retry_after(error) -> Optional[float]:
+        """优先使用服务端 Retry-After 头，缺失则返回 None"""
+        response = getattr(error, 'response', None)
+        headers = getattr(response, 'headers', None)
+        if not headers:
+            return None
+        try:
+            return max(0.0, min(AI.MAX_RETRY_WAIT, float(headers.get('retry-after'))))
+        except (TypeError, ValueError):
+            return None
+
+    def _sleep_backoff(self, attempt: int, total: int, reason: str, error) -> None:
+        if attempt >= total:
+            logger.error(f'{self.name}{reason}，重试次数已用尽: {error}')
+            return
+        wait = self._retry_after(error)
+        if wait is None:
+            wait = min(self.MAX_RETRY_WAIT, self.retry_backoff * (2 ** (attempt - 1)))
+        logger.warning(f'{self.name}{reason}，{wait:.1f}s 后重试 ({attempt}/{total})')
+        time.sleep(wait)
+
+    def _chat(self, messages: list, **extra) -> Optional[str]:
+        """调用大模型并返回文本内容。
+
+        429/5xx/超时/连接异常会退避重试；401/403/400 直接放弃本题（返回 None，
+        由上层当作"未搜到答案"处理，不写入缓存）。
+        """
+        try:
+            client = self._build_client()
+        except Exception as e:
+            logger.error(f'{self.name}初始化客户端失败: {e}')
+            return None
+
+        attempts = max(1, int(self.retry_times or 1))
+        for attempt in range(1, attempts + 1):
+            self._wait_for_interval()
+            try:
+                completion = client.chat.completions.create(**self._completion_kwargs(
+                    model=self.model,
+                    messages=messages,
+                    timeout=self.timeout,
+                    **extra,
+                ))
+            except RateLimitError as e:
+                self._sleep_backoff(attempt, attempts, '触发限流(429)', e)
+                continue
+            except (APITimeoutError, APIConnectionError) as e:
+                self._sleep_backoff(attempt, attempts, '网络异常/超时', e)
+                continue
+            except APIStatusError as e:
+                status = getattr(e, 'status_code', 0)
+                if status in (401, 403):
+                    logger.error(f'{self.name}鉴权失败({status})，请检查 key/余额/权限，本题跳过')
+                    return None
+                if status == 400:
+                    logger.error(f'{self.name}请求被拒绝(400)，请检查 model/endpoint 配置，本题跳过: {e}')
+                    return None
+                self._sleep_backoff(attempt, attempts, f'服务端错误({status})', e)
+                continue
+            except Exception as e:
+                logger.error(f'{self.name}请求异常，本题跳过: {e}')
+                return None
+
+            content = ''
+            try:
+                if completion.choices and completion.choices[0].message:
+                    content = completion.choices[0].message.content or ''
+            except Exception:
+                content = ''
+            if content.strip():
+                return content
+
+            logger.warning(f'{self.name}返回空内容 ({attempt}/{attempts})')
+            if attempt < attempts:
+                time.sleep(min(self.MAX_RETRY_WAIT, self.retry_backoff))
+
+        logger.error(f'{self.name}重试 {attempts} 次后仍未获得有效响应，本题跳过（不写入缓存）')
+        return None
 
     def _query(self, q_info: dict):
         def remove_md_json_wrapper(md_str):
@@ -1038,104 +1162,114 @@ class AI(Tiku):
             match = re.search(pattern, md_str, re.DOTALL)
             return match.group(1).strip() if match else md_str.strip()
 
-        if self.http_proxy:
-            proxy = self.http_proxy
-            httpx_client = httpx.Client(proxy=proxy)
-            client = OpenAI(http_client=httpx_client, base_url = self.endpoint,api_key = self.key)
-        else:
-            client = OpenAI(base_url = self.endpoint,api_key = self.key)
         # 去除选项字母，防止大模型直接输出字母而非内容
-        options_list = q_info['options'].split('\n')
+        options_list = (q_info.get('options') or '').split('\n')
         cleaned_options = [re.sub(r"^[A-Z]\s*", "", option) for option in options_list]
         options = "\n".join(cleaned_options)
-        # 判断题目类型
-        self._wait_for_interval()
-        self.last_request_time = time.time()
-        if q_info['type'] == "single":
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model = self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                    },
-                    {
-                        "role": "user",
-                        "content": f"题目：{q_info['title']}\n选项：{options}"
-                    }
-                ]
-            ))
-        elif q_info['type'] == 'multiple':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model = self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "本题为多选题，你必须选择两个或以上选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\n\"答案2\",\n\"答案3\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                    },
-                    {
-                        "role": "user",
-                        "content": f"题目：{q_info['title']}\n选项：{options}"
-                    }
-                ]
-            ))
-        elif q_info['type'] == 'completion':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model = self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "本题为填空题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                    },
-                    {
-                        "role": "user",
-                        "content": f"题目：{q_info['title']}"
-                    }
-                ]
-            ))
-        elif q_info['type'] == 'judgement':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model = self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "本题为判断题，你只能回答正确或者错误，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"正确\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                    },
-                    {
-                        "role": "user",
-                        "content": f"题目：{q_info['title']}"
-                    }
-                ]
-            ))
-        else:
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model = self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "本题为简答题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"这是我的答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                    },
-                    {
-                        "role": "user",
-                        "content": f"题目：{q_info['title']}"
-                    }
-                ]
-            ))
+        q_type = q_info.get('type')
 
-        try:
-            response = json.loads(remove_md_json_wrapper(completion.choices[0].message.content))
-            sep = "\n"
-            return sep.join(response['Answer']).strip()
-        except:
-            logger.error("无法解析大模型输出内容")
+        if q_type == "single":
+            messages = [
+                {
+                    "role": "system",
+                    "content": "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
+                },
+                {
+                    "role": "user",
+                    "content": f"题目：{q_info['title']}\n选项：{options}"
+                }
+            ]
+        elif q_type == 'multiple':
+            messages = [
+                {
+                    "role": "system",
+                    "content": "本题为多选题，你必须选择两个或以上选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\n\"答案2\",\n\"答案3\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
+                },
+                {
+                    "role": "user",
+                    "content": f"题目：{q_info['title']}\n选项：{options}"
+                }
+            ]
+        elif q_type == 'completion':
+            messages = [
+                {
+                    "role": "system",
+                    "content": "本题为填空题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
+                },
+                {
+                    "role": "user",
+                    "content": f"题目：{q_info['title']}"
+                }
+            ]
+        elif q_type == 'judgement':
+            messages = [
+                {
+                    "role": "system",
+                    "content": "本题为判断题，你只能回答正确或者错误，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"正确\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
+                },
+                {
+                    "role": "user",
+                    "content": f"题目：{q_info['title']}"
+                }
+            ]
+        else:
+            messages = [
+                {
+                    "role": "system",
+                    "content": "本题为简答题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"这是我的答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
+                },
+                {
+                    "role": "user",
+                    "content": f"题目：{q_info['title']}"
+                }
+            ]
+
+        content = self._chat(messages)
+        if not content:
             return None
 
+        try:
+            response = json.loads(remove_md_json_wrapper(content))
+        except Exception:
+            logger.error(f"无法解析大模型输出内容: {str(content)[:120]}")
+            return None
+
+        answer = response.get('Answer') if isinstance(response, dict) else None
+        if answer is None:
+            logger.error(f"大模型输出缺少 Answer 字段: {str(content)[:120]}")
+            return None
+        if isinstance(answer, (list, tuple)):
+            return "\n".join(str(item) for item in answer).strip()
+        return str(answer).strip()
+
+    def _conf_number(self, key: str, default: float) -> float:
+        try:
+            return float(str(self._conf.get(key, default)).strip())
+        except (TypeError, ValueError):
+            logger.warning(f'{self.name}配置 {key} 无效，使用默认值 {default}')
+            return float(default)
+
     def _init_tiku(self):
-        self.endpoint = self._conf['endpoint']
-        self.key = self._conf['key']
-        self.model = self._conf['model']
-        self.http_proxy = self._conf['http_proxy']
-        self.min_interval_seconds = int(self._conf['min_interval_seconds'])
+        self.endpoint = str(self._conf.get('endpoint', '') or '').strip()
+        self.key = str(self._conf.get('key', '') or '').strip()
+        self.model = str(self._conf.get('model', '') or '').strip()
+        self.http_proxy = str(self._conf.get('http_proxy', '') or '').strip()
+        self.min_interval_seconds = self._conf_number('min_interval_seconds', self.DEFAULT_MIN_INTERVAL)
+        self.retry_times = int(self._conf_number('ai_retry_times', self.DEFAULT_RETRY_TIMES))
+        self.retry_backoff = self._conf_number('ai_retry_backoff', self.DEFAULT_RETRY_BACKOFF)
+        self.timeout = self._conf_number('ai_timeout', self.DEFAULT_TIMEOUT)
+        if self.retry_times < 1:
+            self.retry_times = 1
+        if self.retry_backoff < 0:
+            self.retry_backoff = 0.0
+        if not (self.endpoint and self.key and self.model):
+            logger.error(f'{self.name}配置不完整(需要 endpoint/key/model)，已停用该题库')
+            self.DISABLE = True
+            return
+        logger.info(
+            f'{self.name}已启用: endpoint={self.endpoint}, model={self.model}, '
+            f'interval={self.min_interval_seconds}s, retry={self.retry_times}, timeout={self.timeout}s'
+        )
 
     def check_llm_connection(self) -> bool:
         """
@@ -1143,37 +1277,19 @@ class AI(Tiku):
         发送一个简单的测试请求来验证 API 配置
         """
         logger.info(f'正在检查 {self.name} 连接...')
-        try:
-            if self.http_proxy:
-                httpx_client = httpx.Client(proxy=self.http_proxy)
-                client = OpenAI(http_client=httpx_client, base_url=self.endpoint, api_key=self.key)
-            else:
-                client = OpenAI(base_url=self.endpoint, api_key=self.key)
-
-            # 发送一个简单的测试请求
-            self._wait_for_interval()
-            self.last_request_time = time.time()
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=[
-                    {
-                        'role': 'user',
-                        'content': '你好，请回答：1+1 等于几？只回答数字。'
-                    }
-                ],
-                max_tokens=64
-            ))
-            
-            if completion.choices and completion.choices[0].message.content:
-                logger.info(f'{self.name} 连接检查成功')
-                return True
-            else:
-                logger.error(f'{self.name} 连接检查失败：未收到响应')
-                return False
-                
-        except Exception as e:
-            logger.error(f'{self.name} 连接检查失败：{e}')
+        if not (self.endpoint and self.key and self.model):
+            logger.error(f'{self.name} 连接检查失败：endpoint/key/model 未配置完整')
             return False
+
+        content = self._chat(
+            [{'role': 'user', 'content': '你好，请回答：1+1 等于几？只回答数字。'}],
+            max_tokens=64,
+        )
+        if content:
+            logger.info(f'{self.name} 连接检查成功')
+            return True
+        logger.error(f'{self.name} 连接检查失败：未收到有效响应')
+        return False
 
 
 class SiliconFlow(Tiku):

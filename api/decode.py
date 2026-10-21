@@ -431,13 +431,14 @@ def _extract_form_data(soup: BeautifulSoup) -> Dict[str, Any]:
 
 
 def _collect_answer_fields(div_tag, soup, question_id: str) -> Dict[str, str]:
-    """收集某道题在页面上真实存在的答案字段名。
+    """收集某道题在页面上真实存在的答案字段名及其当前值。
 
     超星不同题型/页面版本的字段名并不统一，例如：
       - 单选/多选/判断: ``<input type="hidden" name="answer{id}">``
       - 填空题(旧版):   ``<input name="answer{id}_1">`` / ``answer{id}_2`` ...
       - 填空题(UEditor):``<textarea name="answerEditor{id}1">`` / ``answerEditor{id}2`` ...
     按题目ID前缀收集，避免依赖具体 DOM 层级；若字段不在题目容器内，再回退到全表单匹配。
+    同时保留字段已有的值，用于判断该题是否已经被作答过（避免重复作答/覆盖）。
     """
     fields: Dict[str, str] = {}
 
@@ -447,14 +448,29 @@ def _collect_answer_fields(div_tag, soup, question_id: str) -> Dict[str, str]:
             name_attr = name_attr[0] if name_attr else ""
         return str(name_attr or "")
 
+    def _value_of(tag) -> str:
+        # textarea 的已填内容在标签体里，input 的已填内容在 value 属性里
+        if tag.name == "textarea":
+            return str(tag.text or "").strip()
+        input_type = str(tag.attrs.get("type") or "").strip().lower()
+        if input_type in ("radio", "checkbox"):
+            # 选项控件只有在被选中时才算"已作答"，否则 value 属性是选项值而非答案
+            if "checked" not in tag.attrs:
+                return ""
+        value_attr = tag.attrs.get("value")
+        if isinstance(value_attr, list):
+            value_attr = value_attr[0] if value_attr else ""
+        return str(value_attr or "").strip()
+
     # 优先：题目自身容器内的答案字段
     for tag in div_tag.find_all(["input", "textarea"]):
         name = _name_of(tag)
         if name and not name.startswith("answertype") and name.startswith("answer"):
-            fields[name] = ""
+            fields[name] = _value_of(tag)
 
-    # 兜底：答案字段不在题目容器内时，按题目ID在全表单精确/前缀匹配
-    if not fields and soup is not None:
+    # 兜底/补全：容器内没找到、或容器内值为空时，按题目ID在全表单精确/前缀匹配，
+    # 用表单里真实存在的字段名和值补全（超星有时把答案字段渲染在题目容器之外）
+    if soup is not None:
         plain = f"answer{question_id}"
         editor = f"answerEditor{question_id}"
         for tag in soup.find_all(["input", "textarea"]):
@@ -464,7 +480,9 @@ def _collect_answer_fields(div_tag, soup, question_id: str) -> Dict[str, str]:
             if (name == plain
                     or name.startswith(plain + "_")
                     or (name.startswith(editor) and name[len(editor):].isdigit())):
-                fields[name] = ""
+                value = _value_of(tag)
+                if name not in fields or (not fields[name] and value):
+                    fields[name] = value
 
     return fields
 
@@ -493,6 +511,8 @@ def _process_question(div_tag, font_decoder=None, soup=None) -> Dict[str, Any]:
     answer_field = _collect_answer_fields(div_tag, soup, question_id)
     if not answer_field:
         answer_field[f"answer{question_id}"] = ""
+    # 页面里已经有非空答案值 => 该题此前已作答(可能是历史保存/人工填写)，本次应保留
+    has_answer = any(str(v).strip() for v in answer_field.values())
     answer_field[f"answertype{question_id}"] = q_type_code
 
     return {
@@ -500,6 +520,7 @@ def _process_question(div_tag, font_decoder=None, soup=None) -> Dict[str, Any]:
         "title": q_title,
         "options": q_options,
         "type": q_type,
+        "answered": has_answer,
         "answerField": answer_field,
     }
 
