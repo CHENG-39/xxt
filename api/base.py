@@ -623,64 +623,76 @@ class Chaoxing:
 
         logger.info(f"开始任务: {_job['name']}, 总时长: {duration}s, 已进行: {play_time}s")
 
-        pbar = tqdm(total=duration, initial=play_time, desc=_job["name"],
-                    unit_scale=True, bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}')
+        # 多工作流并行时用 position 分配独立的进度条行, 避免互相覆盖
+        pbar = tqdm(
+            total=duration,
+            initial=play_time,
+            desc=_job["name"],
+            unit_scale=True,
+            bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}',
+            position=getattr(self, "tqdm_position", 0),
+            leave=False,
+            dynamic_ncols=True,
+        )
 
-        forbidden_retry = 0
-        max_forbidden_retry = 2
+        try:
+            forbidden_retry = 0
+            max_forbidden_retry = 2
 
-        passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration, duration,
-                                                _type, headers=headers, _isdrag=4)
-        if passed:
-            logger.info("任务瞬间完成: {}", _job['name'])
+            passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration, duration,
+                                                    _type, headers=headers, _isdrag=4)
+            if passed:
+                logger.info("任务瞬间完成: {}", _job['name'])
+                return StudyResult.SUCCESS
+
+            while not passed:
+                # Sometimes the last request needs to be sent several times to complete the task
+                if play_time - last_log_time >= wait_time or play_time == duration:
+
+                    passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration,
+                                                            int(play_time), _type, headers=headers)
+
+                    if state == 403:
+                        if forbidden_retry >= max_forbidden_retry:
+                            logger.warning("403重试失败, 跳过当前任务")
+                            return StudyResult.FORBIDDEN
+                        forbidden_retry += 1
+                        logger.warning(
+                            "出现403报错, 正在尝试刷新会话状态 (第{}次)",
+                            forbidden_retry,
+                        )
+                        time.sleep(random.uniform(2, 4))
+                        refreshed_meta = self._recover_after_forbidden(_session, _job, _type)
+                        if refreshed_meta:
+                            # FIXME: if those keys aren't present, it should be considered an error rather than falling back
+                            _dtoken = refreshed_meta.get("dtoken", _dtoken)
+                            _duration = refreshed_meta.get("duration", duration)
+                            play_time = refreshed_meta.get("playTime", play_time)
+
+                            logger.debug("Refreshed token: {}, duration: {}, play time: {}", _dtoken, _duration, play_time)
+                            continue
+
+                    elif not passed and state != 200:
+                        return StudyResult.ERROR
+
+                    wait_time = int(random.uniform(30, 90))
+                    last_log_time = play_time
+
+                    logger.trace("Progress logged")
+
+                # Uploading the progress takes time, we assume that the video is still playing in the background, this manually calculates the time elapsed
+                dt = (time.time() - last_iter) * _speed
+                last_iter = time.time()
+                play_time = min(duration, play_time + dt)
+
+                pbar.n = int(play_time)
+                pbar.refresh()
+                time.sleep(gc.THRESHOLD)
+
+            logger.info("任务完成: {}", _job['name'])
             return StudyResult.SUCCESS
-
-        while not passed:
-            # Sometimes the last request needs to be sent several times to complete the task
-            if play_time - last_log_time >= wait_time or play_time == duration:
-
-                passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration,
-                                                        int(play_time), _type, headers=headers)
-
-                if state == 403:
-                    if forbidden_retry >= max_forbidden_retry:
-                        logger.warning("403重试失败, 跳过当前任务")
-                        return StudyResult.FORBIDDEN
-                    forbidden_retry += 1
-                    logger.warning(
-                        "出现403报错, 正在尝试刷新会话状态 (第{}次)",
-                        forbidden_retry,
-                    )
-                    time.sleep(random.uniform(2, 4))
-                    refreshed_meta = self._recover_after_forbidden(_session, _job, _type)
-                    if refreshed_meta:
-                        # FIXME: if those keys aren't present, it should be considered an error rather than falling back
-                        _dtoken = refreshed_meta.get("dtoken", _dtoken)
-                        _duration = refreshed_meta.get("duration", duration)
-                        play_time = refreshed_meta.get("playTime", play_time)
-
-                        logger.debug("Refreshed token: {}, duration: {}, play time: {}", _dtoken, _duration, play_time)
-                        continue
-
-                elif not passed and state != 200:
-                    return StudyResult.ERROR
-
-                wait_time = int(random.uniform(30, 90))
-                last_log_time = play_time
-
-                logger.trace("Progress logged")
-
-            # Uploading the progress takes time, we assume that the video is still playing in the background, this manually calculates the time elapsed
-            dt = (time.time() - last_iter) * _speed
-            last_iter = time.time()
-            play_time = min(duration, play_time + dt)
-
-            pbar.n = int(play_time)
-            pbar.refresh()
-            time.sleep(gc.THRESHOLD)
-
-        logger.info("任务完成: {}", _job['name'])
-        return StudyResult.SUCCESS
+        finally:
+            pbar.close()
 
     def study_document(self, _course, _job) -> StudyResult:
         """

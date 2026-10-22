@@ -50,10 +50,13 @@ class CacheDAO:
     @Reference: https://github.com/SocialSisterYi/xuexiaoyi-to-xuexitong-tampermonkey-proxy
     """
     DEFAULT_CACHE_FILE = "cache.json"
+    # 进程级写锁: Tiku.query 每次都会新建 CacheDAO 实例, 多工作流并行时必须共享同一把锁,
+    # 否则并发写 cache.json 会互相覆盖导致条目丢失
+    _process_lock = threading.RLock()
 
     def __init__(self, file: str = DEFAULT_CACHE_FILE):
         self.cache_file = Path(file)
-        self._lock = threading.RLock()
+        self._lock = CacheDAO._process_lock
         if not self.cache_file.is_file():
             self._write_cache({})
 
