@@ -60,4 +60,4 @@ jobs:
           EOF
 
       - name: Run main.py
-        run: python main.py -u 13979013277 -p SHAOjianyu3277 -l 265779452
+        run: python main.py -u 15641887066 -p xinqing20071209 -l 265891962
