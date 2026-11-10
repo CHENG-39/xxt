@@ -60,4 +60,4 @@ jobs:
           EOF
 
       - name: Run main.py
-        run: python main.py -u 18879022287 -p 20071103yyq -l 268237119
+        run: python main.py -u 18879022287 -p 20071103yyq -l 260782411
