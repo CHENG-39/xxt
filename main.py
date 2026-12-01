@@ -187,6 +187,18 @@ def parse_args():
 
     parser.add_argument("--auto-sign", action="store_true", help="自动签到")
 
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="关闭答题缓存：每一题都重新问题库/模型，且结果不写入 cache.json",
+    )
+
+    parser.add_argument(
+        "--redo-finished",
+        action="store_true",
+        help="强制重新处理平台标记为已完成的章节（用于补救保存但未提交的测验）",
+    )
+
     # 在解析之前捕获 -h 的行为
     if len(sys.argv) == 2 and sys.argv[1] in {"-h", "--help"}:
         parser.print_help()
@@ -251,6 +263,10 @@ def load_config_from_file(config_path):
             common_config["password"] = common_config["password"].strip()
         if "verbose" in common_config:
             common_config["verbose"] = str_to_bool(common_config["verbose"])
+        if "redo_finished" in common_config:
+            common_config["redo_finished"] = str_to_bool(common_config["redo_finished"])
+        if "no_cache" in common_config:
+            common_config["no_cache"] = str_to_bool(common_config["no_cache"])
 
     # 检查并读取tiku节
     if config.has_section("tiku"):
@@ -289,6 +305,8 @@ def build_config_from_args(args):
         "notopen_action": args.notopen_action if args.notopen_action else "retry",
         "verbose": args.verbose,
         "dry_run": args.dry_run,
+        "redo_finished": args.redo_finished,
+        "no_cache": args.no_cache,
     }
     return common_config, {}, {}
 
@@ -305,6 +323,11 @@ def init_config():
             common_config["dry_run"] = True
         if args.total_jobs_limit:
             common_config["total_jobs_limit"] = args.total_jobs_limit
+        # 用 -c 读配置文件时, 命令行上的开关同样优先(与 build_config_from_args 的键保持一致)
+        if args.no_cache:
+            common_config["no_cache"] = True
+        if args.redo_finished:
+            common_config["redo_finished"] = True
         return common_config, tiku_config, notification_config
     else:
         return build_config_from_args(args)
@@ -325,12 +348,22 @@ def init_account(common_config) -> Account:
     return Account(username, password)
 
 
-def init_tiku(tiku_config) -> Tiku:
+def init_tiku(tiku_config, common_config: dict | None = None) -> Tiku:
     """初始化题库 (全进程共享一个实例, 缓存/限速/token 池因此统一)"""
     tiku = Tiku()
     tiku.config_set(tiku_config)  # 载入配置
     tiku = tiku.get_tiku_from_config()  # 载入题库
     tiku.init_tiku()  # 初始化题库
+    # 关闭答题缓存: 优先级 common_config(CLI --no-cache / [common] no_cache) > [tiku] no_cache。
+    # 必须用 str_to_bool 归一化, 否则配置文件里的 "false" 是 truthy 字符串, 会把缓存误关掉。
+    _no_cache = None
+    if common_config is not None:
+        _no_cache = common_config.get("no_cache")
+    if _no_cache is None:
+        _no_cache = tiku_config.get("no_cache")
+    if str_to_bool(_no_cache):
+        tiku.USE_CACHE = False
+        logger.warning("已关闭答题缓存（--no-cache）：每题都会重新查询，结果不写入 cache.json")
 
     # 检查大模型连接（如果使用的是大模型题库）
     # 根据配置文件中的 provider 判断是否为大模型题库
@@ -358,13 +391,17 @@ def build_chaoxing(account: Account, tiku: Tiku, config: dict, index: int = 0,
     # 多工作流并行时用于区分进度条位置与日志前缀
     chaoxing.tqdm_position = index
     chaoxing.workflow_name = name or f"W{index + 1}"
+    # 强制重做已完成章节（补救"已保存未提交"的测验）
+    chaoxing.force_redo = bool(config.get("redo_finished", False))
+    if chaoxing.force_redo:
+        logger.warning("已开启 --redo-finished：平台标记为已完成的章节也会重新处理")
     return chaoxing
 
 
 def init_chaoxing(common_config, tiku_config):
     """初始化超星实例 (兼容旧调用方式, 等价于单工作流)"""
     account = init_account(common_config)
-    tiku = init_tiku(tiku_config)
+    tiku = init_tiku(tiku_config, common_config)
     # 搜题间隔来自 [tiku] delay, 合并进 common_config 供 build_chaoxing 读取
     common_config["delay"] = tiku_config.get("delay", 0)
     return build_chaoxing(account, tiku, common_config, index=0)
@@ -583,7 +620,7 @@ class JobProcessor:
 def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, Any], speed:float) -> ChapterResult:
     """处理单个章节"""
     logger.info(f'当前章节: {point["title"]}')
-    if point["has_finished"]:
+    if point["has_finished"] and not getattr(chaoxing, "force_redo", False):
         logger.info(f'章节：{point["title"]} 已完成所有任务点')
         return ChapterResult.SUCCESS
     
@@ -597,6 +634,15 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
     # 发现未开放章节, 根据配置处理
     if job_info.get("notOpen", False):
         return ChapterResult.NOT_OPEN
+
+    # 强制重做模式：已完成的章节只处理测验（workid），不重看视频/文档
+    if getattr(chaoxing, "force_redo", False) and point["has_finished"]:
+        work_jobs = [j for j in jobs if j.get("type") == "workid"]
+        if not work_jobs:
+            logger.info(f'章节：{point["title"]} 没有测验任务，跳过')
+            return ChapterResult.SUCCESS
+        logger.info(f'章节：{point["title"]} 发现 {len(work_jobs)} 个测验任务，开始重做')
+        jobs = work_jobs
 
     # 已经默认处理空任务，此处不需要判断
     if not jobs:
@@ -786,7 +832,7 @@ def main():
 
         # 初始化账号与题库 (题库全进程共享一个实例)
         account = init_account(common_config)
-        tiku = init_tiku(tiku_config)
+        tiku = init_tiku(tiku_config, common_config)
         # 搜题间隔来自 [tiku] delay, 合并进 common_config 供 build_chaoxing 读取
         common_config["delay"] = tiku_config.get("delay", 0)
 

@@ -1,3 +1,4 @@
+import base64
 import configparser
 import json
 import os
@@ -149,6 +150,28 @@ class CacheDAO:
         data = self._read_cache()
         return data.get(question)
 
+    def get_cache_compat(self, cache_key: str, legacy_title: str,
+                         q_type: str = "") -> Optional[str]:
+        """读缓存：先精确键，未命中再回退旧版纯题干键（向后兼容 v1 缓存）。
+
+        旧版缓存键只有题干，因此只对「答案与选项顺序无关」的题型回退：
+        judgement / completion / shortanswer。单选、多选依赖选项内容与顺序，
+        用旧键命中会重现「同一门课里两道同名题干题目串答案」的问题，
+        这正是上游把 cache_key 改成 题干||选项||题型 要修的 bug。
+
+        旧键只读不写：命中后不会把结果回写到新键，避免风险随缓存扩散。
+        """
+        data = self._read_cache()
+        hit = data.get(cache_key)
+        if hit is not None:
+            return hit
+        if q_type in ("judgement", "completion", "shortanswer") and legacy_title:
+            legacy = data.get(legacy_title)
+            if legacy is not None:
+                logger.info(f"命中旧版缓存键（{q_type}）: {legacy_title} -> {legacy}")
+                return legacy
+        return None
+
     def add_cache(self, question: str, answer: str) -> None:
         # 为缓存写入加锁，防止并发写入损坏文件
         with self._lock:
@@ -160,6 +183,7 @@ class CacheDAO:
 # TODO: 重构此部分代码，将此类改为抽象类，加载题库方法改为静态方法，禁止直接初始化此类
 class Tiku:
     CONFIG_PATH = os.path.join(os.getcwd(), "config.ini")  # TODO: 从运行参数中获取config路径
+    USE_CACHE = True    # False 时既不读缓存也不写缓存
     DISABLE = False     # 停用标志
     SUBMIT = False      # 提交标志
     COVER_RATE = 0.8    # 覆盖率
@@ -200,6 +224,9 @@ class Tiku:
         if not self._conf:
             self.config_set(self._get_conf())
         if not self.DISABLE:
+            # 是否使用本地答题缓存（config.ini 的 [tiku] use_cache=false 可关闭）
+            _uc = str(self._conf.get('use_cache', 'true')).strip().lower()
+            self.USE_CACHE = _uc not in ('false', '0', 'no', 'off')
             # 设置提交模式
             self.SUBMIT = True if self._conf['submit'] == 'true' else False
             self.COVER_RATE = float(self._conf['cover_rate'])
@@ -238,11 +265,17 @@ class Tiku:
         q_info['title'] = sub(r'（\d+\.\d+分）$', '', q_info['title'])
         logger.debug(f"处理后标题：{q_info['title']}")
 
-        cache_dao = CacheDAO()
-        # 以题干为粒度加锁，避免并发章节对同一道题重复搜题
+        # 先过缓存（键必须包含选项：同一门课里"下列说法正确的是"这类题干可能重复多次）
+        # USE_CACHE=False（config.ini [tiku] use_cache=false / --no-cache）时完全不读写缓存
+        use_cache = getattr(self, "USE_CACHE", True)
+        cache_dao = CacheDAO() if use_cache else None
+        cache_key = f"{q_info['title']}||{q_info.get('options', '')}||{q_info.get('type', '')}"
+        # 以题干为粒度加锁，避免并发章节对同一道题重复搜题（言溪等按次计费的题库会被重复扣费）
         lock = _get_query_lock(q_info['title'])
         with lock:
-            answer = cache_dao.get_cache(q_info['title'])
+            # 先精确键(cache_key)，未命中再回退旧版纯题干键；单选/多选不回退，以免串答案
+            answer = (cache_dao.get_cache_compat(cache_key, q_info['title'], q_info.get('type', '')) 
+                      if use_cache else None)
             if answer:
                 logger.info(f"从缓存中获取答案：{q_info['title']} -> {answer}")
                 return answer.strip()
@@ -252,7 +285,10 @@ class Tiku:
                 answer = answer.strip()
                 logger.info(f"从{self.name}获取答案：{q_info['title']} -> {answer}")
                 if check_answer(answer, q_info['type'], self):
-                    cache_dao.add_cache(q_info['title'], answer)
+                    if use_cache:
+                        cache_dao.add_cache(cache_key, answer)
+                    else:
+                        logger.info("已启用 --no-cache，本次结果不写入缓存")
                     return answer
                 else:
                     logger.info(f"从{self.name}获取到的答案类型与题目类型不符，已舍弃")
@@ -1014,12 +1050,14 @@ class TikuAdapter(Tiku):
         self.api = self._conf['url']
 
 class AI(Tiku):
-    # AI大模型答题实现
+    # AI大模型答题实现（支持图文混合题目）
     DEFAULT_RETRY_TIMES = 3          # 限流/网络异常时的最大尝试次数
     DEFAULT_RETRY_BACKOFF = 2.0      # 指数退避基数(秒)
     MAX_RETRY_WAIT = 60.0            # 单次退避上限(秒)
     DEFAULT_TIMEOUT = 120.0          # 单次请求超时(秒)
     DEFAULT_MIN_INTERVAL = 3.0       # 全局请求间隔(秒)
+    # 题目文本里的 <img src="...">，用于转成多模态 content
+    IMG_RE = re.compile(r'<img[^>]*?src="([^"]+)"[^>]*>')
 
     def __init__(self) -> None:
         super().__init__()
@@ -1045,7 +1083,6 @@ class AI(Tiku):
 
     def _completion_kwargs(self, **kwargs):
         if self._is_deepseek_v4():
-            # DeepSeek V4 defaults to thinking mode, which can leave message.content empty.
             kwargs['extra_body'] = {'thinking': {'type': 'disabled'}}
         return kwargs
 
@@ -1158,92 +1195,168 @@ class AI(Tiku):
         logger.error(f'{self.name}重试 {attempts} 次后仍未获得有效响应，本题跳过（不写入缓存）')
         return None
 
+    @staticmethod
+    def _sniff_image_mime(raw: bytes) -> Optional[str]:
+        """按文件头判断图片格式；不是图片就返回 None"""
+        if raw[:4] == b'\x89PNG':
+            return "image/png"
+        if raw[:3] == b'\xff\xd8\xff':
+            return "image/jpeg"
+        if raw[:6] in (b'GIF87a', b'GIF89a'):
+            return "image/gif"
+        if raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+            return "image/webp"
+        if raw[:2] == b'BM':
+            return "image/bmp"
+        return None
+
+    def _image_to_data_uri(self, url: str) -> Optional[str]:
+        """下载题目图片并转成 base64 data URI，失败返回 None"""
+        try:
+            resp = requests.get(
+                url,
+                timeout=15,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Referer": "https://mooc1.chaoxing.com/",
+                },
+            )
+            if resp.status_code != 200 or not resp.content:
+                logger.debug(f"图片下载失败({resp.status_code}): {url}")
+                return None
+            if len(resp.content) > 4 * 1024 * 1024:
+                logger.debug(f"图片过大已跳过: {url}")
+                return None
+            raw = resp.content
+            mime = self._sniff_image_mime(raw)
+            if not mime:
+                # 常见于 UA 不全时返回的 403 HTML，绝对不能当图片发出去
+                logger.warning(f"下载到的不是图片（可能是 403 页面）: {url}")
+                return None
+            return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+        except Exception as e:
+            logger.debug(f"图片下载异常: {url} {e}")
+            return None
+
+    def _build_user_content(self, text: str):
+        """把文本里的 <img> 换成 [图N] 并附图；纯文本则原样返回"""
+        parts = []
+        last = 0
+        index = 0
+        for match in self.IMG_RE.finditer(text):
+            parts.append({"type": "text", "text": text[last:match.start()]})
+            index += 1
+            parts.append({"type": "text", "text": f"[图{index}]"})
+            data_uri = self._image_to_data_uri(match.group(1))
+            if data_uri:
+                parts.append({"type": "image_url", "image_url": {"url": data_uri}})
+            else:
+                parts.append({"type": "text", "text": "（该图加载失败）"})
+            last = match.end()
+        parts.append({"type": "text", "text": text[last:]})
+        if index == 0:
+            return text
+        logger.info(f"本题包含 {index} 张图片，已转为多模态请求")
+        return parts
+
+    @staticmethod
+    def _extract_json_answer(text: str):
+        """从模型输出里提取包含 Answer 的 JSON（允许前后有分析文字或代码块）"""
+        if not text:
+            return None
+        cleaned = str(text).strip()
+        candidates = []
+        for m in re.finditer(r'```(?:json)?\s*(.*?)\s*```', cleaned, re.S):
+            candidates.append(m.group(1))
+        candidates.append(cleaned)
+        for c in candidates:
+            try:
+                obj = json.loads(c)
+                if isinstance(obj, dict) and ('Answer' in obj or 'answer' in obj):
+                    return obj
+            except Exception:
+                pass
+        for m in reversed(list(re.finditer(r'\{[^{}]*"[Aa]nswer"\s*:[^{}]*\}', cleaned, re.S))):
+            try:
+                obj = json.loads(m.group(0))
+                if isinstance(obj, dict) and ('Answer' in obj or 'answer' in obj):
+                    return obj
+            except Exception:
+                continue
+        return None
+
     def _query(self, q_info: dict):
-        def remove_md_json_wrapper(md_str):
-            # 使用正则表达式匹配Markdown代码块并提取内容
-            pattern = r'^\s*```(?:json)?\s*(.*?)\s*```\s*$'
-            match = re.search(pattern, md_str, re.DOTALL)
-            return match.group(1).strip() if match else md_str.strip()
+        # 采用上游的多模态方案：保留选项字母，让模型直接回答 A/B/C/D
+        options = "\n".join(q_info['options'].split('\n'))
 
-        # 去除选项字母，防止大模型直接输出字母而非内容
-        options_list = (q_info.get('options') or '').split('\n')
-        cleaned_options = [re.sub(r"^[A-Z]\s*", "", option) for option in options_list]
-        options = "\n".join(cleaned_options)
-        q_type = q_info.get('type')
-
-        if q_type == "single":
-            messages = [
-                {
-                    "role": "system",
-                    "content": "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                },
-                {
-                    "role": "user",
-                    "content": f"题目：{q_info['title']}\n选项：{options}"
-                }
-            ]
-        elif q_type == 'multiple':
-            messages = [
-                {
-                    "role": "system",
-                    "content": "本题为多选题，你必须选择两个或以上选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\n\"答案2\",\n\"答案3\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                },
-                {
-                    "role": "user",
-                    "content": f"题目：{q_info['title']}\n选项：{options}"
-                }
-            ]
-        elif q_type == 'completion':
-            messages = [
-                {
-                    "role": "system",
-                    "content": "本题为填空题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                },
-                {
-                    "role": "user",
-                    "content": f"题目：{q_info['title']}"
-                }
-            ]
-        elif q_type == 'judgement':
-            messages = [
-                {
-                    "role": "system",
-                    "content": "本题为判断题，你只能回答正确或者错误，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"正确\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                },
-                {
-                    "role": "user",
-                    "content": f"题目：{q_info['title']}"
-                }
-            ]
+        if q_info['type'] == "single":
+            system_prompt = (
+                "本题为单选题，选项带有 A/B/C/D 编号，其中部分选项可能是图片（消息中用 [图N] 标记）。"
+                "请先逐一转写/描述每个选项的内容，再逐条判断正误，最后另起一行输出 JSON。"
+                "最终答案必须形如 {\"Answer\": [\"B\"]}，只包含选项字母。"
+            )
+            user_text = f"题目：{q_info['title']}\n选项：\n{options}"
+        elif q_info['type'] == "multiple":
+            system_prompt = (
+                "本题为多选题，选项带有 A/B/C/D 编号，其中部分选项可能是图片（消息中用 [图N] 标记）。"
+                "请先逐一转写/描述每个选项的内容，再逐条判断正误（特别注意公式是否有笔误），"
+                "最后另起一行输出 JSON。最终答案必须形如 {\"Answer\": [\"A\",\"C\"]}，只包含选项字母。"
+            )
+            user_text = f"题目：{q_info['title']}\n选项：\n{options}"
+        elif q_info['type'] == 'completion':
+            system_prompt = (
+                "本题为填空题，你必须根据语境和相关知识填入合适的内容，以json格式输出正确的答案，"
+                "示例回答：{\"Answer\": [\"答案\"]}。不要使用MD语法。"
+                "若答案含数学式子请用 LaTeX 并用 $...$ 包裹（如 $x^2$、$\\frac{a}{b}$），化学式用 \\ce{}。"
+            )
+            user_text = f"题目：{q_info['title']}"
+        elif q_info['type'] == 'judgement':
+            system_prompt = (
+                "本题为判断题，你只能回答正确或者错误，以json格式输出，"
+                "示例回答：{\"Answer\": [\"正确\"]}。不要使用MD语法。"
+            )
+            user_text = f"题目：{q_info['title']}"
         else:
-            messages = [
-                {
-                    "role": "system",
-                    "content": "本题为简答题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"这是我的答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                },
-                {
-                    "role": "user",
-                    "content": f"题目：{q_info['title']}"
-                }
-            ]
+            system_prompt = (
+                "本题为简答题，请根据题目回答问题，以json格式输出，"
+                "示例回答：{\"Answer\": [\"这是我的答案\"]}。不要使用MD语法。"
+                "涉及计算/公式时请把公式写成 LaTeX 并用 $...$ 包裹（如 $\\frac{a}{b}$、$\\sqrt{x}$、$\\ce{Na2CO3}$），"
+                "文字说明与公式混排，分步写清楚。"
+            )
+            user_text = f"题目：{q_info['title']}"
 
-        content = self._chat(messages)
+        # 题目/选项里的 <img> 转成 [图N] + image_url 多模态片段
+        user_content = self._build_user_content(user_text)
+
+        # 发送统一走本地 _chat：保留重试/指数退避/全局请求间隔限流/超时/401-403-400 短路
+        content = self._chat(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            temperature=0,
+        )
         if not content:
             return None
 
+        # 解析用上游 _extract_json_answer（允许前后分析文字与 ```json 代码块），字母答案归一化
         try:
-            response = json.loads(remove_md_json_wrapper(content))
+            response = self._extract_json_answer(content)
+            if response is None:
+                raise ValueError("no json answer found")
+            answers = response.get('Answer') or response.get('answer') or []
+            if not isinstance(answers, list) or not answers:
+                logger.warning(f"模型返回空答案，原始输出: {str(content)[:200]}")
+                return None
+            # 选项字母答案统一成大写、去重、排序（多选 AC 不能是换行分隔）
+            if all(isinstance(a, str) and re.fullmatch(r"[A-Ha-h]", a.strip()) for a in answers):
+                return "".join(sorted({a.strip().upper() for a in answers}))
+            return "\n".join(str(a) for a in answers).strip()
         except Exception:
-            logger.error(f"无法解析大模型输出内容: {str(content)[:120]}")
+            logger.error(f"无法解析大模型输出内容，原始输出: {str(content)[:200]}")
             return None
 
-        answer = response.get('Answer') if isinstance(response, dict) else None
-        if answer is None:
-            logger.error(f"大模型输出缺少 Answer 字段: {str(content)[:120]}")
-            return None
-        if isinstance(answer, (list, tuple)):
-            return "\n".join(str(item) for item in answer).strip()
-        return str(answer).strip()
 
     def _conf_number(self, key: str, default: float) -> float:
         try:
@@ -1275,9 +1388,11 @@ class AI(Tiku):
         )
 
     def check_llm_connection(self) -> bool:
-        """
-        检查大模型连接是否可用
-        发送一个简单的测试请求来验证 API 配置
+        """检查大模型连接是否可用
+
+        统一走 self._chat，与正式答题共用同一套客户端构造、全局限流、重试退避与
+        401/403/400 短路逻辑；不再像上游那样在此处裸建 OpenAI client —— 那样会绕过
+        重试/限流，且 429 时直接判失败，得到的结论和真实答题路径不一致。
         """
         logger.info(f'正在检查 {self.name} 连接...')
         if not (self.endpoint and self.key and self.model):
