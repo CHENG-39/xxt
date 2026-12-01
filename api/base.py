@@ -66,6 +66,17 @@ def split_blank_answer(res: str, count: int):
     return [str(res).strip()] + [""] * (count - 1)
 
 
+def _answer_field_order(field: str):
+    """按答案字段最后的数字后缀排序：answer1_1 < answer1_2 < answer2_10。
+
+    超星的填空字段名有 answer{id}_N 与 answerEditor{id}N 两种，页面字段被
+    _collect_answer_fields 的"全表单兜底补全"插入时可能不是 DOM 顺序（例如
+    容器内先收到 _2、容器外补 _1），直接按 dict 插入序 zip 会把答案填到错误的空位。
+    """
+    m = re.search(r"(\d+)$", field)
+    return (int(m.group(1)) if m else 0, field)
+
+
 def fill_answer_fields(q: dict, answer: str):
     """按页面上真实存在的答案字段逐一填写（兼容填空题多空 answer{id}_1、answer{id}_2 ...）"""
     fields = [k for k in q["answerField"] if k.startswith("answer") and not k.startswith("answertype")]
@@ -74,11 +85,12 @@ def fill_answer_fields(q: dict, answer: str):
         for field in fields:
             q["answerField"][field] = value
         return
+    # 必须先按 _N 数字后缀排序再配对，否则乱序插入的字段会错位
+    fields = sorted(fields, key=_answer_field_order)
     values = split_blank_answer(answer, len(fields))
     for field, value in zip(fields, values):
         q["answerField"][field] = value
     logger.info(f"填空题多空拆分 -> {dict(zip(fields, values))}   (原始: {answer})")
-
 
 class SessionManager:
     _instance = None
@@ -620,8 +632,11 @@ class Chaoxing:
         last_log_time = 0
         last_iter = time.time()
         wait_time = int(random.uniform(30, 90))
+        if _speed > 1:
+            # 2 倍速下如果一次跳 60~180 秒，服务端可能判定异常不认进度
+            wait_time = min(wait_time, 30)
 
-        logger.info(f"开始任务: {_job['name']}, 总时长: {duration}s, 已进行: {play_time}s")
+        logger.info(f"开始任务: {_job['name']}, 总时长: {duration}s, 已进行: {play_time}s, 倍速: {_speed}x")
 
         pbar = tqdm(total=duration, initial=play_time, desc=_job["name"],
                     unit_scale=True, bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}')
@@ -713,6 +728,60 @@ class Chaoxing:
             return StudyResult.ERROR
         else:
             return StudyResult.SUCCESS
+
+    def _record_failed_work(self, course_title, work_title, work_key, questions_list, path="未通过测验记录.md"):
+        """把提交后仍未及格的测验记录到文件，供用户手工处理"""
+        try:
+            import os
+            from datetime import datetime
+            marker = f"<!-- work:{work_key} -->"
+            existing = ""
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf8") as fp:
+                    existing = fp.read()
+            if marker in existing:
+                logger.info(f"未通过测验已在记录文件中：{work_title}")
+                return
+            is_new = not existing
+            lines = []
+            if is_new:
+                lines.append("# 未通过测验记录")
+                lines.append("")
+                lines.append("> 这些测验提交后仍未达到及格线（stuStatus=5），平台侧没有重做入口。")
+                lines.append("> 请对照题目手动核对，或联系老师重置该测验。")
+                lines.append("")
+            lines.append(f"## {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | {course_title} | {work_title}")
+            lines.append("")
+            lines.append(f"- 状态：提交成功，但未达到及格线（stuStatus=5）")
+            lines.append(f"- 题目数量：{len(questions_list)}")
+            lines.append("")
+            for i, q in enumerate(questions_list, 1):
+                _type_map = {"single": "单选题", "multiple": "多选题", "judgement": "判断题",
+                             "completion": "填空题", "shortanswer": "简答题"}
+                _qtype = _type_map.get(str(q.get('type', '')), str(q.get('type', '')))
+                _title = re.sub(r'^【[^】]*】\s*', '', str(q.get('title', '')).strip())
+                lines.append(f"### {i}. [{_qtype}] {_title}")
+                lines.append("")
+                for opt in str(q.get('options') or '').split('\n'):
+                    _opt = opt.strip()
+                    if not _opt:
+                        continue
+                    _opt = re.sub(r'<img[^>]*?src="([^"]+)"[^>]*>', r'![图](\1)', _opt)
+                    _opt = re.sub(r'^([A-Da-d])\.\s*\1\s*', r'\1. ', _opt)
+                    lines.append(f"- {_opt}")
+                ans = q.get('answerField', {}).get(f"answer{q.get('id', '')}", '')
+                lines.append("")
+                lines.append(f"**本次提交的答案：{ans if ans else '（空）'}**")
+                lines.append("")
+            lines.append(marker)
+            lines.append("")
+            with open(path, "a" if not is_new else "w", encoding="utf8") as fp:
+                if not is_new:
+                    fp.write("\n")
+                fp.write("\n".join(lines) + "\n")
+            logger.warning(f"已把未通过的测验记录到 {path}：{work_title}")
+        except Exception as e:
+            logger.error(f"写入未通过测验记录失败: {e}")
 
     def study_work(self, _course, _job, _job_info) -> StudyResult:
         # FIXME: 这一块可以单独搞一个类出来了，方法里面又套方法，每一次调用都会创建新的方法，十分浪费
@@ -833,7 +902,7 @@ class Chaoxing:
                 res = [res]
             for c in res:
                 # 仅在字符串长度大于1时才尝试去除开头的字母编号，防止误删单个字母答案
-                cleaned = re.sub(r'^[A-Za-z]\s*[.、:：)?）]?\s*|[.,!?;:，。！？；：]', '', c) if len(c) > 1 else c
+                cleaned = re.sub(r'^[A-Za-z]\s*[.、:：)?）]\s*|[.,!?;:，。！？；：]', '', c) if len(c) > 1 else c
                 cleaned_res.append(cleaned.strip())
 
             return cleaned_res
@@ -921,7 +990,11 @@ class Chaoxing:
 
         _url = "https://mooc1.chaoxing.com/mooc-ans/api/work"
 
-        @with_retry(max_retries=3, delay=1)
+        # 强制重做模式下，已提交的测验本来就取不到题目，不必反复重试
+        _retry_times = 1 if getattr(self, "force_redo", False) else 3
+        _retry_delay = 0 if getattr(self, "force_redo", False) else 1
+
+        @with_retry(max_retries=_retry_times, delay=_retry_delay)
         def fetch_response():
             return _session.get(
                 _url,
@@ -950,10 +1023,25 @@ class Chaoxing:
         try:
             final_resp, questions = fetch_response()
         except Exception as e:
+            # 强制重做模式下，取不到题目通常说明该测验已提交/已完成，直接跳过
+            if getattr(self, "force_redo", False):
+                logger.warning(f"该测验已提交或无法再次作答，跳过: {e}")
+                return StudyResult.SUCCESS
             logger.error(f"请求失败: {e}")
             return StudyResult.ERROR
 
         _ORIGIN_HTML_CONTENT = final_resp.text  # 用于配合输出网页源码, 帮助修复#391错误
+        _question_list = questions.get("questions", [])
+        _work_title = ""
+        try:
+            import html as _html
+            for _cand in re.findall(r"<h3[^>]*>(.*?)</h3>", final_resp.text, re.S):
+                _txt = _html.unescape(re.sub(r"<[^>]+>", "", _cand)).strip()
+                if _txt:
+                    _work_title = _txt
+                    break
+        except Exception:
+            pass
 
         # 搜题
         total_questions = len(questions["questions"])
@@ -972,7 +1060,11 @@ class Chaoxing:
                     q[f'answerSource{q["id"]}'] = "random"
                 else:
                     # 根据响应结果选择答案
-                    if q["type"] == "multiple":
+                    # 新增：题库/模型直接返回选项字母（如 B / AC）时优先采用
+                    _letters = res.strip() if isinstance(res, str) else ""
+                    if q["type"] in ("single", "multiple") and re.fullmatch(r"[A-Ha-h]{1,8}", _letters):
+                        answer = _letters.upper()
+                    elif q["type"] == "multiple":
                         # 多选处理
                         options_list = multi_cut(q["options"])
                         res_list = multi_cut(res)
@@ -1005,7 +1097,30 @@ class Chaoxing:
                             if not answer and t_res:
                                 answer = best_option_by_similarity(t_res[0], options_list, threshold=0.8)
                     elif q["type"] == "judgement":
-                        answer = "true" if self.tiku.judgement_select(res) else "false"
+                        # 题库/模型可能返回单个字母（A/B）等非"正确/错误"表述。
+                        # judgement_select 对两个列表都不命中的答案会随机作答（只打 error 日志），
+                        # 所以先按选项文本把字母映射回语义，再交给它判断。
+                        # 注意它一定返回 bool（不命中时随机），无法用返回值区分"映射失败"，
+                        # 因此映射是否成功必须自己判断。
+                        _judge_res = res
+                        if isinstance(res, str) and re.fullmatch(r"[A-Za-z]", res.strip()):
+                            _judge_letter = res.strip().upper()
+                            _opts = multi_cut(q.get("options") or "")
+                            if _opts:
+                                _idx = ord(_judge_letter) - ord("A")
+                                if 0 <= _idx < len(_opts):
+                                    _judge_res = _opts[_idx]
+                                    # 选项文本通常带 "A. " 前缀，必须去掉再交给 judgement_select 比对，
+                                    # 否则 true_list/false_list 两个都不命中，又会退化成随机作答
+                                    _judge_cleaned = clean_res([_judge_res])
+                                    if _judge_cleaned:
+                                        _judge_res = _judge_cleaned[0]
+                                    logger.info(f"判断题答案 {_judge_letter} 按选项文本映射 -> {_judge_res}")
+                                else:
+                                    logger.warning(
+                                        f"判断题答案字母 {_judge_letter} 超出选项范围（共 {len(_opts)} 项），按原答案处理"
+                                    )
+                        answer = "true" if self.tiku.judgement_select(_judge_res) else "false"
                     elif q["type"] == "completion":
                         if isinstance(res, list):
                             answer = "".join(res)
@@ -1087,6 +1202,14 @@ class Chaoxing:
             res_json = res.json()
             if res_json["status"]:
                 logger.info(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题成功 -> {res_json["msg"]}')
+                if questions["pyFlag"] == "" and res_json.get("stuStatus") == 5:
+                    logger.warning("本次提交未达到及格线（stuStatus=5），任务点不会恢复，需要重做该测验")
+                    self._record_failed_work(
+                        str(_course.get("title", "")),
+                        _work_title or str(_job.get("jobid", "")),
+                        f'{_course.get("courseId")}-{_job.get("jobid")}',
+                        _question_list,
+                    )
             else:
                 logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {res_json["msg"]}')
                 return StudyResult.ERROR
