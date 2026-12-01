@@ -2,7 +2,7 @@ name: 刷课
  
 on: 
   push:
-    branches: [ main, feat/ai-answer ]
+    branches: [ main, feat/ai-answer ,feat/multi-course-list ]
   #是否开始每天8点定时刷课，若要开启请把下面两行注释去掉
   #schedule:
   #  - cron: "0 8 * * *" 
@@ -53,7 +53,7 @@ jobs:
           ai_retry_backoff=2.0
           ai_timeout=120
           check_llm_connection=false
-          submit=false
+          submit=true
           cover_rate=0.9
           true_list=正确,对,√,是
           false_list=错误,错,×,否,不对,不正确
@@ -64,4 +64,4 @@ jobs:
       # 也可以用 -l "111,222|333" 一次传入多条
       # 多工作流时建议加 -j 2~4 并用 --total-jobs-limit 控制总章节并发
       - name: Run main.py
-        run: python main.py -u 13979013277 -p SHAOjianyu3277 -l 265779452
+        run: python main.py -u 13959441116 -p jyx123456 -l "224014647,265470208|244686484"
