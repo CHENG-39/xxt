@@ -783,10 +783,47 @@ class Chaoxing:
         except Exception as e:
             logger.error(f"写入未通过测验记录失败: {e}")
 
+    # 提交未及格后最多再重做几次（1 = 只重做一次，共 2 次作答机会）
+    REANSWER_ATTEMPTS = 1
+
     def study_work(self, _course, _job, _job_info) -> StudyResult:
+        """章节测验：先正常作答一次。
+
+        若提交返回「本次提交未达到及格线」(stuStatus=5)，则忽略页面上已有答案、
+        重新搜题作答一次；重做后仍然不及格就记档并放弃，不再继续重试。
+        """
+        _failed = None
+        _result = StudyResult.SUCCESS
+        for _attempt in range(1, self.REANSWER_ATTEMPTS + 2):
+            _force = _attempt > 1
+            if _force:
+                logger.warning(f"第 {_attempt - 1} 次提交未达到及格线，重新作答（第 {_attempt} 次）")
+            _result, _failed = self._study_work_once(
+                _course, _job, _job_info, force_reanswer=_force
+            )
+            if _failed is None:
+                if _force:
+                    logger.info("重做后已达到及格线")
+                return _result
+            if not _force:
+                # 首次未及格，继续下一轮重做
+                continue
+        # 走到这里说明只有重做仍未及格（或用尽次数）
+        _failed_title, _failed_questions = _failed
+        logger.error(f"重新作答后仍未达到及格线，放弃该测验: {_failed_title}")
+        self._record_failed_work(
+            str(_course.get("title", "")),
+            _failed_title or str(_job.get("jobid", "")),
+            f'{_course.get("courseId")}-{_job.get("jobid")}',
+            _failed_questions,
+        )
+        return _result
+
+
+    def _study_work_once(self, _course, _job, _job_info, force_reanswer: bool = False):
         # FIXME: 这一块可以单独搞一个类出来了，方法里面又套方法，每一次调用都会创建新的方法，十分浪费
         if self.tiku.DISABLE or not self.tiku:
-            return StudyResult.SUCCESS
+            return StudyResult.SUCCESS, None
         _ORIGIN_HTML_CONTENT = ""  # 用于配合输出网页源码, 帮助修复#391错误
 
         def random_answer(options: str) -> str:
@@ -1026,9 +1063,9 @@ class Chaoxing:
             # 强制重做模式下，取不到题目通常说明该测验已提交/已完成，直接跳过
             if getattr(self, "force_redo", False):
                 logger.warning(f"该测验已提交或无法再次作答，跳过: {e}")
-                return StudyResult.SUCCESS
+                return StudyResult.SUCCESS, None
             logger.error(f"请求失败: {e}")
-            return StudyResult.ERROR
+            return StudyResult.ERROR, None
 
         _ORIGIN_HTML_CONTENT = final_resp.text  # 用于配合输出网页源码, 帮助修复#391错误
         _question_list = questions.get("questions", [])
@@ -1050,7 +1087,7 @@ class Chaoxing:
             logger.debug(f"当前题目信息 -> {q}")
             # 页面上已有答案的题：不再搜题、不再覆盖，直接保留原答案
             # （例如上一轮只保存未提交、或人工在网页上填过答案）
-            if q.get("answered"):
+            if q.get("answered") and not force_reanswer:
                 logger.info(f'题目已有答案, 跳过作答: {q["title"]}')
                 q[f'answerSource{q["id"]}'] = "existing"
                 found_answers += 1
@@ -1212,20 +1249,18 @@ class Chaoxing:
             if res_json["status"]:
                 logger.info(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题成功 -> {res_json["msg"]}')
                 if questions["pyFlag"] == "" and res_json.get("stuStatus") == 5:
-                    logger.warning("本次提交未达到及格线（stuStatus=5），任务点不会恢复，需要重做该测验")
-                    self._record_failed_work(
-                        str(_course.get("title", "")),
-                        _work_title or str(_job.get("jobid", "")),
-                        f'{_course.get("courseId")}-{_job.get("jobid")}',
-                        _question_list,
-                    )
+                    logger.warning("本次提交未达到及格线（stuStatus=5）")
+                    # 不在这一层记档：由 study_work 决定是否重做，重做后仍不及格才记档
+                    return StudyResult.SUCCESS, (_work_title or str(_job.get("jobid", "")),
+                                                 list(_question_list))
             else:
                 logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {res_json["msg"]}')
-                return StudyResult.ERROR
+                return StudyResult.ERROR, None
         else:
             logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {res.text}')
-            return StudyResult.ERROR
-        return StudyResult.SUCCESS
+            return StudyResult.ERROR, None
+        return StudyResult.SUCCESS, None
+
 
     def study_read(self, _course, _job, _job_info) -> StudyResult:
         """
