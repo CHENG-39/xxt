@@ -60,4 +60,4 @@ jobs:
           EOF
 
       - name: Run main.py
-        run: python main.py -u 13732995526 -p cyq200639 -l 258541713
+        run: python main.py -u 13732995526 -p cyq200639 -l 224014647
